@@ -17,6 +17,15 @@ textarea{width:100%;box-sizing:border-box;height:8rem;font:inherit}
 #pop h2{margin:0;font-family:Georgia,serif}
 .sent{margin-top:.75rem;padding:.5rem .75rem;border-left:4px solid #2a8a78;background:var(--bg)}
 #bar{position:fixed;top:0;left:0;width:100%;height:3px}
+[hidden]{display:none!important}
+#toc{font:inherit;max-width:100%}
+#text{position:relative}
+#pop.top{inset:0 0 auto 0}
+.paged{overflow:hidden}
+.paged main{height:100dvh;box-sizing:border-box;padding-bottom:.5rem;display:flex;flex-direction:column}
+.paged #reader{flex:1;min-height:0;display:flex;flex-direction:column}
+.paged #reader p{margin:.25rem 0}
+.paged #text{flex:1;min-height:0;overflow:hidden}
 </style>
 </head>
 <body>
@@ -31,7 +40,7 @@ textarea{width:100%;box-sizing:border-box;height:8rem;font:inherit}
 <p id="status"></p>
 </div>
 <div id="reader" hidden>
-<p><button id="home">Library</button> <button id="smaller">A−</button> <button id="bigger">A+</button> <button id="mode">Scroll</button></p>
+<p><button id="home">Library</button> <button id="smaller">A−</button> <button id="bigger">A+</button> <button id="mode">Scroll</button> <select id="toc" aria-label="Chapter"></select></p>
 <div id="text" lang="es"></div>
 <p><button id="prev">← Previous</button> <span id="where"></span> <button id="next">Next →</button></p>
 </div>
@@ -184,6 +193,7 @@ async function tap(span,sentence){
   const word=current=span.textContent, pop=$('pop');
   const result=el('div','Looking up…'), translation=el('div');
   pop.hidden=false;
+  pop.classList.toggle('top',span.getBoundingClientRect().top>innerHeight/2);
   pop.replaceChildren(translation,el('h2',word),el('div',ipa(word)),button('Play word',()=>speak(word)),' ',
     button('Play sentence',()=>speak(sentence)),' ',
     button('Translate sentence',async()=>{
@@ -208,7 +218,7 @@ async function tap(span,sentence){
 }
 
 let size=store.get('size')||1.3;
-const resize=step=>{size=Math.min(2.4,Math.max(1,size+step));$('text').style.setProperty('--size',size+'rem');store.set('size',size)};
+const resize=step=>{size=Math.min(2.4,Math.max(1,size+step));$('text').style.setProperty('--size',size+'rem');store.set('size',size);if(book&&mode==='pages')layout()};
 
 const dbReady=new Promise((ok,no)=>{const r=indexedDB.open('reader',2);r.onupgradeneeded=()=>{const d=r.result;if(!d.objectStoreNames.contains('books'))d.createObjectStore('books',{keyPath:'id'});d.createObjectStore('words',{keyPath:'k'})};r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
 async function db(method,arg,store='books'){
@@ -222,16 +232,33 @@ async function readEpub(file){
   const path=(await xml('META-INF/container.xml')).querySelector('rootfile').getAttribute('full-path');
   const opf=await xml(path), all=n=>[...opf.getElementsByTagNameNS('*',n)];
   const hrefs=new Map(all('item').map(i=>[i.getAttribute('id'),i.getAttribute('href')]));
-  const chapters=[];
+  const chapters=[], toc=[], marks=[];
+  const items=all('item');
+  const nav=items.find(i=>i.getAttribute('media-type')==='application/x-dtbncx+xml')||items.find(i=>/\bnav\b/.test(i.getAttribute('properties')||''));
+  if(nav){
+    const base=new URL(nav.getAttribute('href'),'http://x/'+path), isNcx=/ncx/.test(nav.getAttribute('media-type'));
+    const doc=await xml(decodeURIComponent(base.pathname.slice(1)));
+    for(const n of doc.querySelectorAll(isNcx?'navPoint':'nav a[href]')){
+      const u=new URL(isNcx?n.querySelector('content').getAttribute('src'):n.getAttribute('href'),base);
+      const label=(isNcx?n.querySelector('text'):n).textContent.replace(/\s+/g,' ').trim();
+      if(label)marks.push({label,file:decodeURIComponent(u.pathname.slice(1)),id:decodeURIComponent(u.hash.slice(1))});
+    }
+  }
   for(const ref of all('itemref')){
     const p=decodeURIComponent(new URL(hrefs.get(ref.getAttribute('idref')),'http://x/'+path).pathname.slice(1));
     const doc=new DOMParser().parseFromString(await zip.file(p).async('string'),'text/html');
     const sel='h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,dt,dd,div';
     const blocks=[...doc.body.querySelectorAll(sel)].filter(e=>!e.querySelector(sel));
     const text=(blocks.length?blocks:[doc.body]).map(e=>e.textContent.replace(/\s+/g,' ').trim()).filter(Boolean).join('\n\n');
-    if(text)chapters.push(text);
+    if(!text)continue;
+    for(const m of marks.filter(m=>m.file===p)){
+      const t=m.id&&doc.getElementById(m.id);
+      const k=t?blocks.findIndex(b=>b===t||b.contains(t)||t.compareDocumentPosition(b)&4):0;
+      toc.push({label:m.label,ch:chapters.length,pos:k>0?words(blocks.slice(0,k).map(b=>b.textContent).join(' ')).length:0});
+    }
+    chapters.push(text);
   }
-  return {title:all('title')[0]?.textContent||file.name,chapters};
+  return {title:all('title')[0]?.textContent||file.name,chapters,toc};
 }
 function split(text){
   const parts=[''];
@@ -244,34 +271,25 @@ function split(text){
 // Cut Project Gutenberg's header and licence
 function trim(chapters){
   const mark=w=>new RegExp('\\*\\*\\* ?'+w+' OF TH(E|IS) PROJECT GUTENBERG EBOOK[\\s\\S]*?\\*\\*\\*','i');
-  let c=[...chapters];
+  let c=[...chapters], first=0, gone=0;
   const a=c.findIndex(t=>mark('START').test(t));
-  if(a>=0){c=c.slice(a);c[0]=c[0].split(mark('START')).pop()}
+  if(a>=0){c=c.slice(a);const n=words(c[0]).length;c[0]=c[0].split(mark('START')).pop();first=a;gone=n-words(c[0]).length}
   const b=c.findIndex(t=>mark('END').test(t));
   if(b>=0){c=c.slice(0,b+1);c[b]=c[b].slice(0,c[b].search(mark('END')))}
-  return c.filter(t=>t.trim());
+  const keep=c.map((t,i)=>i).filter(i=>c[i].trim());
+  const move=toc=>toc.flatMap(e=>{const i=e.ch-first,ch=keep.indexOf(i);return ch<0?[]:[{label:e.label,ch,pos:Math.max(0,e.pos-(i?0:gone))}]});
+  return {chapters:keep.map(i=>c[i]),move};
 }
-async function add(title,chapters){
-  chapters=trim(chapters);
+async function add(title,raw,rawToc=[]){
+  const {chapters,move}=trim(raw), toc=move(rawToc);
   if(!chapters.join('').trim())throw Error('No text found');
-  await db('put',{id:Date.now(),title,chapters,ch:0,pos:0});
+  await db('put',{id:Date.now(),title,chapters,toc,ch:0,pos:0});
   await library();
 }
 
 let book,timer;
 const words=t=>segment(t,'word').filter(p=>p.isWordLike).map(p=>p.segment);
-let pages=[],starts=[],pi=0,mode=store.get('mode')||'pages';
-function paginate(text){
-  const out=[''];
-  for(const para of text.split(/\n\n+/)){
-    let gap='\n\n';
-    for(const {segment:t} of segment(para,'sentence')){
-      if(out.at(-1)&&out.at(-1).length+t.length>600){out.push('');gap=''}
-      out[out.length-1]+=(out.at(-1)?gap:'')+t;gap='';
-    }
-  }
-  return out;
-}
+let pages=[],pi=0,mode=store.get('mode')||'pages';
 const spans=()=>[...$('text').querySelectorAll('.w')];
 const firstVisible=()=>Math.max(0,spans().findIndex(w=>w.getBoundingClientRect().bottom>0));
 function savePos(){
@@ -280,32 +298,58 @@ function savePos(){
   if(mode==='scroll')book.pos=firstVisible();
   db('put',book);
 }
+function status(){
+  $('where').textContent=mode==='pages'?`${pi+1}/${pages.length}`:`${book.ch+1}/${book.chapters.length}`;
+  const at=mode==='pages'?(pages[pi+1]?.i??1e9)-1:firstVisible();
+  const n=(book.toc||[]).findLastIndex(e=>e.ch<book.ch||(e.ch===book.ch&&e.pos<=at));
+  $('toc').value=n;
+}
+function layout(){
+  const t=$('text'), H=t.clientHeight;
+  t.querySelector('.end')?.remove();
+  const end=el('div');end.className='end';end.style.height=H+'px';
+  pages=[{top:0,i:0}];
+  const line=parseFloat(getComputedStyle(t).lineHeight);
+  spans().forEach((w,i)=>{
+    const top=w.offsetTop-Math.max(0,(line-w.offsetHeight)/2);
+    if(top+line-pages.at(-1).top>H+1)pages.push({top,i});
+  });
+  t.append(end);
+  pi=Math.max(0,pages.findLastIndex(g=>g.i<=book.pos));
+  flip();
+}
+function flip(){
+  const t=$('text'), g=pages[pi], next=pages[pi+1];
+  $('pop').hidden=true;
+  t.scrollTop=g.top;
+  t.style.clipPath=next?`inset(0 0 ${Math.max(0,t.clientHeight-(next.top-g.top))}px 0)`:'none';
+  status();
+}
 function render(){
   $('pop').hidden=true;
-  const text=book.chapters[book.ch];
-  pages=mode==='pages'?paginate(text):[text];
-  let n=0;starts=pages.map(t=>{const at=n;n+=words(t).length;return at});
-  pi=Math.max(0,starts.findLastIndex(at=>at<=book.pos));
-  show(pages[pi]);
-  $('where').textContent=`Ch ${book.ch+1}/${book.chapters.length}`+(mode==='pages'?` · p ${pi+1}/${pages.length}`:'');
+  document.body.classList.toggle('paged',mode==='pages');
   $('mode').textContent=mode==='pages'?'Scroll':'Pages';
+  $('toc').replaceChildren(...(book.toc||[]).map((e,i)=>new Option(e.label,i)));
+  $('toc').hidden=!book.toc?.length;
+  show(book.chapters[book.ch]);
   scrollTo(0,0);
-  if(mode==='scroll'&&book.pos)spans()[book.pos]?.scrollIntoView();
+  if(mode==='pages')layout();
+  else{$('text').style.clipPath='none';if(book.pos)spans()[book.pos]?.scrollIntoView();status()}
 }
 function turn(step){
   clearTimeout(timer);
-  if(mode==='pages'&&pages[pi+step]!==undefined)book.pos=starts[pi+step];
-  else if(book.chapters[book.ch+step]!==undefined){book.ch+=step;book.pos=step<0&&mode==='pages'?1e9:0}
-  else return;
-  render();
-  if(mode==='pages')book.pos=starts[pi];
+  if(mode==='pages'&&pages[pi+step]){pi+=step;book.pos=pages[pi].i;flip()}
+  else if(book.chapters[book.ch+step]!==undefined){
+    book.ch+=step;book.pos=step<0&&mode==='pages'?1e9:0;render();
+    if(mode==='pages')book.pos=pages[pi].i;
+  }else return;
   db('put',book);
 }
 // Words to load: what is on screen first, then onwards through the chapter
 function wanted(){
   if(mode==='pages'){
-    const now=spans().map(w=>w.textContent);
-    return {now,all:now.concat(words(pages.slice(pi+1,pi+6).join(' ')))};
+    const list=spans().map(w=>w.textContent), from=pages[pi]?.i||0;
+    return {now:list.slice(from,pages[pi+1]?.i),all:list.slice(from,from+500)};
   }
   const list=spans(), from=firstVisible();
   const now=list.slice(from).filter(w=>w.getBoundingClientRect().top<innerHeight).map(w=>w.textContent);
@@ -329,6 +373,7 @@ async function preload(){
 }
 async function library(){
   if(book){savePos();book=null}
+  document.body.classList.remove('paged');
   $('reader').hidden=$('pop').hidden=$('bar').hidden=true;$('library').hidden=false;
   
   const books=await db('getAll');
@@ -342,6 +387,9 @@ async function library(){
 $('smaller').onclick=()=>resize(-.1);
 $('bigger').onclick=()=>resize(.1);
 $('home').onclick=library;
+$('toc').onchange=e=>{const t=book.toc[e.target.value];book.ch=t.ch;book.pos=t.pos;render();db('put',book)};
+let resizing;
+addEventListener('resize',()=>{clearTimeout(resizing);resizing=setTimeout(()=>{if(book&&mode==='pages')layout()},200)});
 $('mode').onclick=()=>{savePos();mode=mode==='pages'?'scroll':'pages';store.set('mode',mode);render()};
 let touch;
 $('text').ontouchstart=e=>touch=e.touches[0];
@@ -354,7 +402,7 @@ $('file').onchange=async e=>{
   $('status').textContent='Importing…';
   try{
     const b=/\.epub$/i.test(f.name)?await readEpub(f):{title:f.name.replace(/\.txt$/i,''),chapters:split(await f.text())};
-    await add(b.title,b.chapters);$('status').textContent='';
+    await add(b.title,b.chapters,b.toc);$('status').textContent='';
   }catch(err){$('status').textContent='Couldn’t import: '+err.message}
   e.target.value='';
 };

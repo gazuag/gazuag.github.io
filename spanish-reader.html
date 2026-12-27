@@ -15,6 +15,7 @@ button,.file{font:inherit;padding:.4rem .7rem;border:1px solid;border-radius:6px
 textarea{width:100%;box-sizing:border-box;height:8rem;font:inherit}
 #pop{position:fixed;inset:auto 0 0 0;max-height:45vh;overflow:auto;background:var(--panel);padding:1rem max(1rem,calc(50% - 18rem))}
 #pop h2{margin:0;font-family:Georgia,serif}
+.sent{margin-top:.75rem;padding:.5rem .75rem;border-left:4px solid #2a8a78;background:var(--bg)}
 </style>
 </head>
 <body>
@@ -41,13 +42,13 @@ const el=(tag,text)=>{const e=document.createElement(tag);if(text)e.textContent=
 // Intl.Segmenter also splits languages written without spaces, such as Chinese
 const segment=(s,g)=>[...new Intl.Segmenter(LANG,{granularity:g}).segment(s)];
 function show(text){
-  $('text').replaceChildren();
+  $('text').replaceChildren();seen.disconnect();queue.length=0;
   for(const s of segment(text,'sentence'))
     for(const p of segment(s.segment,'word')){
       if(!p.isWordLike){$('text').append(p.segment);continue}
       const w=el('span',p.segment);w.className='w';
       w.onclick=()=>tap(w,s.segment.trim());
-      $('text').append(w);
+      $('text').append(w);seen.observe(w);
     }
 }
 
@@ -56,26 +57,19 @@ const wiki=(kind,word)=>fetch(`https://en.wiktionary.org/api/rest_v1/page/${kind
 
 async function define(word){
   const r=await wiki('definition',word);
-  if(!r.ok)return null;
-  const entries=(await r.json())[LANG];
-  if(!entries)return null;
-  let lemma=null;
-  const senses=[];
-  for(const e of entries)for(const d of e.definitions){
-    const body=plain(d.definition), meaning=body.textContent.trim();
-    if(!meaning)continue;
-    lemma ||= body.querySelector('.form-of-definition-link')?.textContent;
-    const ex=d.parsedExamples?.[0];
-    senses.push({pos:e.partOfSpeech,meaning,ex:ex&&plain(ex.example).textContent,tr:ex&&plain(ex.translation).textContent});
-  }
-  return {word,lemma,senses:senses.slice(0,4)};
-}
-async function ipa(word){
-  try{
-    const r=await wiki('html',word);
-    const d=new DOMParser().parseFromString(await r.text(),'text/html');
-    return d.getElementById('Spanish')?.closest('section').querySelector('.IPA')?.textContent||'';
-  }catch{return ''}
+  if(r.status===404)return [];
+  if(!r.ok)throw Error('Dictionary busy ('+r.status+')');
+  return ((await r.json())[LANG]||[]).map(e=>{
+    let lemma=null;const senses=[];
+    for(const d of e.definitions){
+      const body=plain(d.definition), meaning=body.textContent.trim();
+      if(!meaning)continue;
+      lemma ||= body.querySelector('.form-of-definition-link')?.textContent;
+      const ex=d.parsedExamples?.[0];
+      senses.push({meaning,ex:ex&&plain(ex.example).textContent,tr:ex&&plain(ex.translation).textContent});
+    }
+    return {pos:e.partOfSpeech,lemma,senses:senses.slice(0,3)};
+  }).filter(e=>e.senses.length);
 }
 async function translate(q){
   const r=await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(q)}&langpair=${LANG}|en`);
@@ -83,52 +77,109 @@ async function translate(q){
   if(j.responseStatus!=200)throw Error('translation unavailable');
   return j.responseData.translatedText;
 }
-async function lookup(word){
-  const key='w2:'+LANG+':'+word.toLowerCase(), saved=store.get(key);
-  if(saved)return saved;
-  const errors=[], safe=(name,p)=>p.catch(e=>{errors.push(name+': '+e.message);return null});
-  const [form,dict]=await Promise.all([
-    safe('Translation',translate(word.toLowerCase())),
-    safe('Dictionary',define(word.toLowerCase()).then(d=>d||define(word)))
-  ]);
-  const out={form,senses:dict?.senses||[],errors};
-  if(dict){
-    out.ipa=await ipa(dict.word);
-    if(dict.lemma)out.base=await safe('Base word',define(dict.lemma));
-  }
-  if(!errors.length)store.set(key,out);
-  return out;
+const pending=new Map();
+function lookup(word){
+  const low=word.toLowerCase(), key='w3:'+LANG+':'+low, saved=store.get(key);
+  if(saved)return Promise.resolve(saved);
+  if(!pending.has(key))pending.set(key,(async()=>{
+    let entries=await define(low);
+    if(!entries.length&&word!==low)entries=await define(word);
+    await Promise.all(entries.filter(e=>e.lemma).map(async e=>{
+      const base=await define(e.lemma);
+      e.base=(base.find(b=>b.pos===e.pos)||base[0])?.senses.slice(0,2);
+    }));
+    store.set(key,entries);
+    return entries;
+  })().finally(()=>pending.delete(key)));
+  return pending.get(key);
 }
 
-function speak(t){speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t);u.lang=VOICE;u.rate=.85;speechSynthesis.speak(u)}
+// Preload words on screen and about one screen ahead, two at a time
+const queue=[];let active=0,pause=0;
+function pump(){
+  while(active<2&&queue.length&&Date.now()>pause){
+    active++;
+    lookup(queue.shift()).catch(()=>{pause=Date.now()+30000;setTimeout(pump,30100)})
+      .finally(()=>{active--;setTimeout(pump,200)});
+  }
+}
+const seen=new IntersectionObserver(list=>{
+  for(const i of list)if(i.isIntersecting){seen.unobserve(i.target);queue.push(i.target.textContent)}
+  pump();
+},{rootMargin:'0px 0px 100% 0px'});
+
+let voices=[],utterance;
+const loadVoices=()=>voices=speechSynthesis.getVoices();
+loadVoices();speechSynthesis.onvoiceschanged=loadVoices;
+function speak(t){
+  const s=speechSynthesis;
+  if(!voices.length)loadVoices();
+  if(s.speaking||s.pending)s.cancel();
+  utterance=new SpeechSynthesisUtterance(t);utterance.lang=VOICE;utterance.rate=.9;
+  const v=voices.find(v=>v.lang===VOICE)||voices.find(v=>v.lang.startsWith(LANG));
+  if(v)utterance.voice=v;
+  utterance.onerror=e=>{if(!/cancel|interrupt/.test(e.error))alert('Audio failed: '+e.error)};
+  s.resume();s.speak(utterance);
+}
 const button=(label,fn)=>{const b=el('button',label);b.onclick=fn;return b};
-const senses=list=>list.flatMap(s=>{
-  const out=[el('p',`${s.meaning} (${s.pos.toLowerCase()})`)];
-  if(s.ex)out.push(el('small',s.ex+(s.tr?' = '+s.tr:'')));
-  return out;
-});
+
+// English present tense only; other forms keep their grammar label
+function inflect(grammar,gloss){
+  const m=gloss.match(/^to (\w+)([^,;(]*)/);
+  if(!m||!/present indicative/.test(grammar))return null;
+  const [,v,rest]=m;
+  if(/third-person singular/.test(grammar)){
+    const s={be:'is',have:'has'}[v]||(/(s|sh|ch|x|o)$/.test(v)?v+'es':/[^aeiou]y$/.test(v)?v.slice(0,-1)+'ies':v+'s');
+    return '(he/she/it) '+s+rest;
+  }
+  if(v==='be')return null;
+  if(/third-person plural/.test(grammar))return '(they) '+v+rest;
+  if(/first-person singular/.test(grammar))return '(I) '+v+rest;
+  return null;
+}
+function headline(e){
+  const g=e.senses.map(s=>s.meaning).join(' '), base=e.base?.[0]?.meaning;
+  if(!e.lemma||!base)return `${e.senses[0].meaning} (${e.pos.toLowerCase()})`;
+  return `${inflect(g,base)||base} (${e.pos.toLowerCase()}, form of ${e.lemma})`;
+}
+function details(entries){
+  const box=el('details');box.append(el('summary','Grammar and more meanings'));
+  for(const e of entries){
+    box.append(el('h3',e.pos+(e.lemma?' · base form: '+e.lemma:'')));
+    for(const s of [...e.senses,...(e.base||[])]){
+      box.append(el('p',s.meaning));
+      if(s.ex)box.append(el('small',s.ex+(s.tr?' = '+s.tr:'')));
+    }
+  }
+  return box;
+}
 
 let current;
 async function tap(span,sentence){
   document.querySelector('.on')?.classList.remove('on');
   span.classList.add('on');
   const word=current=span.textContent, pop=$('pop');
-  const result=el('p','Looking up…'), translation=el('p');
+  const result=el('div','Looking up…'), translation=el('div');
   pop.hidden=false;
   pop.replaceChildren(el('h2',word),button('Play word',()=>speak(word)),' ',
     button('Play sentence',()=>speak(sentence)),' ',
-    button('Translate sentence',async()=>{translation.textContent=await translate(sentence).catch(()=>'Couldn’t translate. Try again later.')}),' ',
-    button('Close',()=>pop.hidden=true),translation,result);
+    button('Translate sentence',async()=>{
+      translation.className='sent';
+      const t=await translate(sentence).catch(()=>'Couldn’t translate. Try again later.');
+      translation.replaceChildren(el('small','Sentence in English'),el('div',t));
+    }),' ',button('Close',()=>pop.hidden=true),result,translation);
   try{
-    const d=await lookup(word);
+    const entries=[...await lookup(word)];
     if(current!==word)return;
-    const blocked=!d.form&&!d.senses.length&&d.errors.some(e=>/fetch|load failed|network/i.test(e));
-    result.replaceWith(el('p',d.ipa),
-      ...(d.form?[el('h3',word+' = '+d.form),el('small','Machine translation of the word on its own')]:[]),
-      ...senses(d.senses),
-      ...(d.base?[el('h3','Base form: '+d.base.word),...senses(d.base.senses)]:[]),
-      ...(blocked?[el('p','This page can’t reach the dictionary. Open it in your browser from a web address, such as GitHub Pages, not from a file preview.')]:[]),
-      ...d.errors.map(e=>el('small',e+'. ')));
+    // Guess the part of speech from the word before
+    const before=span.previousSibling?.previousSibling?.textContent?.toLowerCase();
+    const want=/^(se|me|te|nos|yo|tú|él|ella|no)$/.test(before)?'Verb':/^(el|la|los|las|un|una|su)$/.test(before)?'Noun':null;
+    entries.sort((a,b)=>(b.pos===want)-(a.pos===want));
+    if(!entries.length){
+      const t=await translate(word);
+      result.textContent='Not in the dictionary. Machine guess: '+t;return;
+    }
+    result.replaceChildren(...entries.map(e=>el('p',headline(e))),details(entries));
   }catch(e){result.textContent='Lookup failed: '+e.message}
 }
 

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spanish reader</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fbfcfa,#172120);--fg:light-dark(#1d2b2a,#dfe8e4);--mark:light-dark(#ffe58a,#655200);--panel:light-dark(#e9f0ec,#223130)}
+body{margin:0;background:var(--bg);color:var(--fg);font:1rem/1.5 system-ui,sans-serif}
+main{max-width:36rem;margin:auto;padding:1rem 1rem 55vh}
+#text{font:var(--size,1.3rem)/1.8 Literata,Georgia,serif;white-space:pre-wrap}
+.w{cursor:pointer;border-radius:3px}
+.w.on{background:var(--mark)}
+button,.file{font:inherit;padding:.4rem .7rem;border:1px solid;border-radius:6px;background:none;color:inherit;cursor:pointer}
+textarea{width:100%;box-sizing:border-box;height:8rem;font:inherit}
+#pop{position:fixed;inset:auto 0 0 0;max-height:45vh;overflow:auto;background:var(--panel);padding:1rem max(1rem,calc(50% - 18rem))}
+#pop h2{margin:0;font-family:Georgia,serif}
+</style>
+</head>
+<body>
+<main>
+<p><button id="smaller">A−</button> <button id="bigger">A+</button> <button id="edit">Change text</button></p>
+<div id="editor" hidden>
+<textarea id="input" placeholder="Paste Spanish text here"></textarea>
+<p><button id="load">Read this text</button> <label class="file">Open .txt file <input type="file" id="file" accept=".txt" hidden></label></p>
+</div>
+<div id="text" lang="es"></div>
+</main>
+<div id="pop" hidden></div>
+<script>
+const LANG='es', VOICE='es-ES';
+const SAMPLE=`El gato de Ana
+
+Ana tiene un gato pequeño. El gato se llama Sol. Por la mañana, Sol duerme cerca de la ventana. Por la noche, corre por toda la casa.
+
+Un día, Ana no encuentra a su gato. Busca debajo de la cama y detrás de la puerta. "¿Dónde estás?", pregunta. Al final, abre la mochila. ¡Allí está Sol, muy contento!`;
+const $=id=>document.getElementById(id);
+const store={get(k){try{return JSON.parse(localStorage.getItem(k))}catch{return null}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}};
+const el=(tag,text)=>{const e=document.createElement(tag);if(text)e.textContent=text;return e};
+
+// Intl.Segmenter also splits languages written without spaces, such as Chinese
+const segment=(s,g)=>[...new Intl.Segmenter(LANG,{granularity:g}).segment(s)];
+function show(text){
+  $('text').replaceChildren();
+  for(const s of segment(text,'sentence'))
+    for(const p of segment(s.segment,'word')){
+      if(!p.isWordLike){$('text').append(p.segment);continue}
+      const w=el('span',p.segment);w.className='w';
+      w.onclick=()=>tap(w,s.segment.trim());
+      $('text').append(w);
+    }
+}
+
+const plain=html=>{const d=new DOMParser().parseFromString(html||'','text/html');d.querySelectorAll('style,link').forEach(n=>n.remove());return d.body};
+const wiki=(kind,word)=>fetch(`https://en.wiktionary.org/api/rest_v1/page/${kind}/${encodeURIComponent(word)}`);
+
+async function define(word){
+  const r=await wiki('definition',word);
+  if(!r.ok)return null;
+  const entries=(await r.json())[LANG];
+  if(!entries)return null;
+  let lemma=null;
+  const senses=[];
+  for(const e of entries)for(const d of e.definitions){
+    const body=plain(d.definition), meaning=body.textContent.trim();
+    if(!meaning)continue;
+    lemma ||= body.querySelector('.form-of-definition-link')?.textContent;
+    const ex=d.parsedExamples?.[0];
+    senses.push({pos:e.partOfSpeech,meaning,ex:ex&&plain(ex.example).textContent,tr:ex&&plain(ex.translation).textContent});
+  }
+  return {word,lemma,senses:senses.slice(0,4)};
+}
+async function ipa(word){
+  try{
+    const r=await wiki('html',word);
+    const d=new DOMParser().parseFromString(await r.text(),'text/html');
+    return d.getElementById('Spanish')?.closest('section').querySelector('.IPA')?.textContent||'';
+  }catch{return ''}
+}
+async function translate(q){
+  const r=await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(q)}&langpair=${LANG}|en`);
+  const j=await r.json();
+  if(j.responseStatus!=200)throw Error('translation unavailable');
+  return j.responseData.translatedText;
+}
+async function lookup(word){
+  const key='w2:'+LANG+':'+word.toLowerCase(), saved=store.get(key);
+  if(saved)return saved;
+  const errors=[], safe=(name,p)=>p.catch(e=>{errors.push(name+': '+e.message);return null});
+  const [form,dict]=await Promise.all([
+    safe('Translation',translate(word.toLowerCase())),
+    safe('Dictionary',define(word.toLowerCase()).then(d=>d||define(word)))
+  ]);
+  const out={form,senses:dict?.senses||[],errors};
+  if(dict){
+    out.ipa=await ipa(dict.word);
+    if(dict.lemma)out.base=await safe('Base word',define(dict.lemma));
+  }
+  if(!errors.length)store.set(key,out);
+  return out;
+}
+
+function speak(t){speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t);u.lang=VOICE;u.rate=.85;speechSynthesis.speak(u)}
+const button=(label,fn)=>{const b=el('button',label);b.onclick=fn;return b};
+const senses=list=>list.flatMap(s=>{
+  const out=[el('p',`${s.meaning} (${s.pos.toLowerCase()})`)];
+  if(s.ex)out.push(el('small',s.ex+(s.tr?' = '+s.tr:'')));
+  return out;
+});
+
+let current;
+async function tap(span,sentence){
+  document.querySelector('.on')?.classList.remove('on');
+  span.classList.add('on');
+  const word=current=span.textContent, pop=$('pop');
+  const result=el('p','Looking up…'), translation=el('p');
+  pop.hidden=false;
+  pop.replaceChildren(el('h2',word),button('Play word',()=>speak(word)),' ',
+    button('Play sentence',()=>speak(sentence)),' ',
+    button('Translate sentence',async()=>{translation.textContent=await translate(sentence).catch(()=>'Couldn’t translate. Try again later.')}),' ',
+    button('Close',()=>pop.hidden=true),translation,result);
+  try{
+    const d=await lookup(word);
+    if(current!==word)return;
+    const blocked=!d.form&&!d.senses.length&&d.errors.some(e=>/fetch|load failed|network/i.test(e));
+    result.replaceWith(el('p',d.ipa),
+      ...(d.form?[el('h3',word+' = '+d.form),el('small','Machine translation of the word on its own')]:[]),
+      ...senses(d.senses),
+      ...(d.base?[el('h3','Base form: '+d.base.word),...senses(d.base.senses)]:[]),
+      ...(blocked?[el('p','This page can’t reach the dictionary. Open it in your browser from a web address, such as GitHub Pages, not from a file preview.')]:[]),
+      ...d.errors.map(e=>el('small',e+'. ')));
+  }catch(e){result.textContent='Lookup failed: '+e.message}
+}
+
+let size=store.get('size')||1.3;
+const resize=step=>{size=Math.min(2.4,Math.max(1,size+step));$('text').style.setProperty('--size',size+'rem');store.set('size',size)};
+$('smaller').onclick=()=>resize(-.1);
+$('bigger').onclick=()=>resize(.1);
+$('edit').onclick=()=>$('editor').hidden=!$('editor').hidden;
+const open=t=>{if(!t.trim())return;store.set('text',t);show(t);$('editor').hidden=true;scrollTo(0,0)};
+$('load').onclick=()=>open($('input').value);
+$('file').onchange=async e=>{const f=e.target.files[0];if(f)open(await f.text())};
+resize(0);
+show(store.get('text')||SAMPLE);
+</script>
+</body>
+</html>

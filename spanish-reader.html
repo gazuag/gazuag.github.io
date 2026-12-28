@@ -41,7 +41,7 @@ textarea{width:100%;box-sizing:border-box;height:8rem;font:inherit}
 <details>
 <summary>Find Spanish books on Project Gutenberg</summary>
 <p><input id="proxy" type="url" placeholder="Your Worker address (https://…workers.dev)" style="width:100%"></p>
-<p><input id="query" placeholder="Title or author"> <select id="sort"><option value="popular">Most popular</option><option value="descending">Newest</option></select> <button id="search">Search</button></p>
+<p><input id="query" placeholder="Title or author"> <select id="sort"><option value="popular">Most popular</option><option value="descending">Newest</option><option value="title">Title</option></select> <button id="search">Search</button></p>
 <div id="found"></div>
 <button id="more" hidden>Next results</button>
 </details>
@@ -421,30 +421,39 @@ async function viaProxy(path){
   $('proxy').value=base;
   if(!base)throw Error('enter your Worker address first');
   store.set('proxy',base);
-  const r=await fetch(base+path);
+  const r=await fetch(base+path,{signal:AbortSignal.timeout(90000)});
   if(!r.ok)throw Error(`${r.status} from ${base+path} ${(await r.text()).slice(0,80)}`);
   return r;
 }
+let catalog;
+const fold=t=>t.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
+function card(b){
+  const row=el('p',`${b.title}, ${b.authors} `);
+  const get=button('Download',async()=>{
+    get.disabled=true;get.textContent='Downloading…';
+    try{
+      const blob=await (await viaProxy('/book?id='+b.id)).blob();
+      const epub=await readEpub(new File([blob],b.title+'.epub'));
+      await add(epub.title,epub.chapters,epub.toc);
+      get.textContent='Added';
+    }catch(e){get.disabled=false;get.textContent='Retry';$('status').textContent='Download failed: '+e.message}
+  });
+  row.append(get);return row;
+}
 async function find(n){
-  page=n;$('found').textContent='Searching…';$('more').hidden=true;
+  page=n;$('more').hidden=true;
   try{
-    const q=new URLSearchParams({languages:LANG,search:$('query').value.trim(),sort:$('sort').value,page});
-    const data=await (await viaProxy('/search?'+q)).json();
-    $('found').replaceChildren(...data.results.map(b=>{
-      const row=el('p',`${b.title}, ${b.authors.map(a=>a.name).join('; ')} `);
-      const get=button('Download',async()=>{
-        get.disabled=true;get.textContent='Downloading…';
-        try{
-          const blob=await (await viaProxy('/book?id='+b.id)).blob();
-          const epub=await readEpub(new File([blob],b.title+'.epub'));
-          await add(epub.title,epub.chapters,epub.toc);
-          get.textContent='Added';
-        }catch(e){get.disabled=false;get.textContent='Retry';$('status').textContent='Download failed: '+e.message}
-      });
-      row.append(get);return row;
-    }));
-    if(!data.results.length)$('found').textContent='No books found.';
-    $('more').hidden=!data.next;
+    if(!catalog){
+      $('found').textContent='Loading book list…';
+      const r=await fetch(LANG+'-books.json');
+      if(!r.ok)throw Error(`${LANG}-books.json not found next to the app (${r.status})`);
+      catalog=await r.json();
+    }
+    const terms=fold($('query').value).split(/\s+/).filter(Boolean), by=$('sort').value;
+    const hits=catalog.filter(b=>{const t=fold(b.title+' '+b.authors);return terms.every(x=>t.includes(x))})
+      .sort((a,b)=>by==='title'?a.title.localeCompare(b.title,LANG):by==='descending'?b.id-a.id:b.downloads-a.downloads);
+    $('found').replaceChildren(el('small',hits.length+' books'),...hits.slice((page-1)*20,page*20).map(card));
+    $('more').hidden=page*20>=hits.length;
   }catch(e){$('found').textContent='Search failed: '+e.message}
 }
 $('search').onclick=()=>find(1);

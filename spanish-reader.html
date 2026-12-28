@@ -416,11 +416,13 @@ $('file').onchange=async e=>{
 addEventListener('scroll',()=>{clearTimeout(timer);timer=setTimeout(savePos,500)});
 let page=1;
 async function viaProxy(path){
-  const base=$('proxy').value.trim().replace(/\/+$/,'');
+  let base=$('proxy').value.trim().replace(/\/+$/,'').replace(/\/(search|book)(\?.*)?$/,'');
+  if(base&&!/^https?:\/\//i.test(base))base='https://'+base;
+  $('proxy').value=base;
   if(!base)throw Error('enter your Worker address first');
   store.set('proxy',base);
   const r=await fetch(base+path);
-  if(!r.ok)throw Error('server answered '+r.status);
+  if(!r.ok)throw Error(`${r.status} from ${base+path} ${(await r.text()).slice(0,80)}`);
   return r;
 }
 async function find(n){
